@@ -15,6 +15,7 @@ from bosch_thermostat_client.exceptions import (
 )
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_PASSWORD
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -168,23 +169,27 @@ class BoschFlowHandler(config_entries.ConfigFlow):
             if uuid:
                 await self.async_set_unique_id(uuid)
                 self._abort_if_unique_id_configured()
+        except AbortFlow:
+            raise
         except (DeviceException, EncryptionException) as err:
             _LOGGER.error("Wrong IP or credentials at %s - %s", host, err)
             return self.async_abort(reason="faulty_credentials")
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.error("Error connecting Bosch at %s - %s", host, err)
+            return self.async_abort(reason="unknown")
         else:
             _LOGGER.debug("Adding Bosch entry.")
+            data = {
+                CONF_ADDRESS: device.host,
+                UUID: uuid,
+                ACCESS_KEY: device.access_key,
+                ACCESS_TOKEN: device.access_token,
+                CONF_DEVICE_TYPE: self._choose_type,
+                CONF_PROTOCOL: session_type,
+            }
             return self.async_create_entry(
                 title=device.device_name or "Unknown model",
-                data={
-                    CONF_ADDRESS: device.host,
-                    UUID: uuid,
-                    ACCESS_KEY: device.access_key,
-                    ACCESS_TOKEN: device.access_token,
-                    CONF_DEVICE_TYPE: self._choose_type,
-                    CONF_PROTOCOL: session_type,
-                },
+                data=data,
             )
 
     async def async_step_discovery(self, discovery_info=None):

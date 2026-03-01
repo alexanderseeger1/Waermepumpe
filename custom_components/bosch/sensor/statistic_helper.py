@@ -9,6 +9,10 @@ from homeassistant.components.recorder.models import (
     StatisticMetaData,
     datetime_to_timestamp_or_none,
 )
+try:
+    from homeassistant.components.recorder.models import StatisticMeanType
+except ImportError:
+    StatisticMeanType = None
 from sqlalchemy.exc import IntegrityError
 from homeassistant.util import dt as dt_util
 
@@ -71,45 +75,57 @@ class StatisticHelper(BoschBaseSensor):
     @property
     def statistic_metadata(self) -> StatisticMetaData:
         """Statistic Metadata recorder model class."""
-        return StatisticMetaData(
-            has_mean=False,
-            has_sum=True,
-            name=f"Stats {self._name}",
-            source=self._domain_name.lower(),
-            statistic_id=self.statistic_id,
-            unit_of_measurement=self._unit_of_measurement,
-        )
+        kwargs = {
+            "has_mean": False,
+            "has_sum": True,
+            "name": f"Stats {self._name}",
+            "source": self._domain_name.lower(),
+            "statistic_id": self.statistic_id,
+            "unit_of_measurement": self._unit_of_measurement,
+            "unit_class": None,
+        }
+        if StatisticMeanType:
+            kwargs["mean_type"] = StatisticMeanType.NONE
+        return StatisticMetaData(**kwargs)
 
     async def get_last_stat(self) -> dict[str, list[StatisticsRow]]:
-        return await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics,
-            self.hass,
-            1,
-            self.statistic_id,
-            True,
-            {"state", "sum"},
-        )
+        try:
+            return await get_instance(self.hass).async_add_executor_job(
+                get_last_statistics,
+                self.hass,
+                1,
+                self.statistic_id,
+                True,
+                {"state", "sum"},
+            )
+        except Exception as err:
+            _LOGGER.debug("Can't fetch last stats: %s", err)
+            return {}
 
     async def get_stats_from_ha_db(
         self, start_time: datetime, end_time: datetime
     ) -> dict[str, list[StatisticsRow]]:
         """Get stats during period."""
-        return await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period,
-            self.hass,
-            start_time,
-            end_time,
-            [self.statistic_id],
-            "hour",
-            None,
-            {"state", "sum"},
-        )
+        try:
+            return await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                start_time,
+                end_time,
+                [self.statistic_id],
+                "hour",
+                None,
+                {"state", "sum"},
+            )
+        except Exception as err:
+            _LOGGER.debug("Can't fetch stats from DB: %s", err)
+            return {}
 
     def add_external_stats(self, stats: list[StatisticData]) -> None:
         """Add external statistics."""
-        self._state = -17
         if not stats:
             return
+        self._state = stats[-1]["state"]
         async_add_external_statistics(self.hass, self.statistic_metadata, stats)
         self.async_schedule_update_ha_state()
 

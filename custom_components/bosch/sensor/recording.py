@@ -44,16 +44,29 @@ class RecordingSensor(StatisticHelper):
         self._attr_device_class = self._bosch_object.device_class
         self._attr_state_class = self._bosch_object.state_class
 
-        self._attr_last_reset = last_reset
+        if (
+            self._attr_device_class == "temperature"
+            and self._attr_state_class == "total"
+        ):
+            self._attr_state_class = "measurement"
+
+        if self._attr_state_class == "total":
+            self._attr_last_reset = last_reset
         if self._update_init:
             self._update_init = False
-            self.async_schedule_update_ha_state()
+        self.async_schedule_update_ha_state()
 
     async def async_old_gather_update(self) -> None:
         """Old async update."""
         data = self._bosch_object.get_property(self._attr_uri)
         now = dt_util.now()
-        if not data and not data.get(VALUE):
+        if not data or not data.get(VALUE):
+            _LOGGER.debug(
+                "Recording %s: No data from bosch_object for uri %s. Raw data: %s",
+                self.unique_id,
+                self._attr_uri,
+                data,
+            )
             return
 
         def get_last_full_hour() -> datetime:
@@ -67,6 +80,35 @@ class RecordingSensor(StatisticHelper):
             for row in data[VALUE]:
                 if row["d"] == last_hour:
                     return row.get(VALUE)
+
+            # Fallback for slow gateways with processing delays:
+            # Some gateways (e.g. KM100) write recording data with a 2-3 hour lag.
+            # Instead of returning unavailable, use the latest available value.
+            _LOGGER.debug(
+                "Recording %s: Could not find %s in data. Last items: %s",
+                self.unique_id,
+                last_hour,
+                [x["d"] for x in data[VALUE][-5:]] if data[VALUE] else "Empty",
+            )
+            if data[VALUE]:
+                latest_entry = data[VALUE][-1]
+                latest_date = latest_entry["d"]
+                age = now - latest_date if latest_date else None
+                if age and age <= timedelta(hours=6):
+                    _LOGGER.debug(
+                        "Recording %s: Using fallback value from %s (age: %s)",
+                        self.unique_id,
+                        latest_date,
+                        age,
+                    )
+                    return latest_entry.get(VALUE)
+                _LOGGER.warning(
+                    "Recording %s: Latest available data from %s is too old (age: %s). "
+                    "Check gateway clock synchronization.",
+                    self.unique_id,
+                    latest_date,
+                    age,
+                )
             return STATE_UNAVAILABLE
 
         self._state = find_idx()
@@ -95,10 +137,10 @@ class RecordingSensor(StatisticHelper):
         now = dt_util.now()
         diff = now - start
         if now.day == start.day:
-            _LOGGER.warn("Can't upsert today date. Try again tomorrow.")
+            _LOGGER.warning("Can't upsert today date. Try again tomorrow.")
             return
         if diff > timedelta(days=60):
-            _LOGGER.warn(
+            _LOGGER.warning(
                 "Update more than 60 days might take some time! Component will try to do that anyway!"
             )
         stats = await self.fetch_past_data(
@@ -108,7 +150,10 @@ class RecordingSensor(StatisticHelper):
             _LOGGER.debug("No stats found. Exiting.")
             return
         stats_dict = {
-            dt_util.as_timestamp(stat["d"]): stat for stat in stats.values()
+            dt_util.as_timestamp(
+                stat["d"].replace(minute=0, second=0, microsecond=0)
+            ): stat
+            for stat in stats.values()
         }
         # get stats from HA database
         last_stats = await self.get_stats_from_ha_db(
@@ -202,12 +247,20 @@ class RecordingSensor(StatisticHelper):
                 start_time=start_time, stop_time=now
             )
             if not all_stats:
-                _LOGGER.warn("Stats not found.")
+                _LOGGER.debug("30 days stats not found. Trying 1 day.")
+                start_time = now - timedelta(days=1)
+                all_stats = await self.fetch_past_data(
+                    start_time=start_time, stop_time=now
+                )
+            if not all_stats:
+                _LOGGER.debug("Stats not found.")
                 return
             all_stats = list(all_stats.values())
             self.append_statistics(stats=all_stats, sum=_sum, now=now)
             return
 
+        self._state = last_stat[self.statistic_id][0].get("state")
+        self.async_schedule_update_ha_state()
         start_of_day = dt_util.start_of_local_day()
         last_stat_row = last_stat[self.statistic_id][0]
         last_stat_start = timestamp_to_datetime_or_none(
@@ -224,6 +277,9 @@ class RecordingSensor(StatisticHelper):
             )
 
         last_stats = await get_last_stats_in_ha()
+
+        if not last_stats:
+            last_stats = last_stat
 
         all_stats = []
 
@@ -278,3 +334,16 @@ class RecordingSensor(StatisticHelper):
         if self.statistic_id in last_stats:
             all_stats, _sum = await get_last_stats_from_bosch_api()
             self.append_statistics(stats=all_stats, sum=_sum, now=now)
+        else:
+            _LOGGER.debug(
+                "Statistic ID %s not found in last_stats keys: %s. "
+                "Falling back to last_stat.",
+                self.statistic_id,
+                list(last_stats.keys()),
+            )
+            # last_stat is guaranteed to contain self.statistic_id at this point
+            # (checked at method entry). Use it as fallback.
+            last_stats = last_stat
+            if self.statistic_id in last_stats:
+                all_stats, _sum = await get_last_stats_from_bosch_api()
+                self.append_statistics(stats=all_stats, sum=_sum, now=now)
